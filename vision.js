@@ -1,0 +1,184 @@
+import * as ort from './vendor/ort.wasm.min.mjs'
+import {clamp,overlap,hsv,measure,identify,rate} from './analysis.js'
+
+export async function initialize([wasm,detector,recognizer]) {
+  ort.env.wasm.numThreads=1
+  ort.env.wasm.wasmBinary=wasm
+  ort.env.logLevel='error'
+  const options={executionProviders:['wasm'],graphOptimizationLevel:'all'}
+  const segment=await ort.InferenceSession.create(detector,options)
+  const classify=await ort.InferenceSession.create(recognizer,options)
+  return {segment,classify}
+}
+
+function input(image,w,h) {
+  const W=Math.ceil(w/32)*32,H=Math.ceil(h/32)*32, plane=W*H
+  const left=(W-w)>>1, top=(H-h)>>1, data=new Float32Array(3*plane).fill(114/255)
+  for(let y=0;y<h;y++) {
+    for(let x=0,i=4*y*w,j=(top+y)*W+left;x<w;x++,i+=4,j++){
+      data[j]=image[i]/255
+      data[j+plane]=image[i+1]/255
+      data[j+2*plane]=image[i+2]/255
+    }
+  }
+  return {images:new ort.Tensor('float32',data,[1,3,H,W]),left,top}
+}
+
+function candidates(t,offset,w,h,manual) {
+  const a=t.data, n=t.dims[2], proposals=[]
+  for(let i=0;i<n;i++){
+    let confidence=0
+    for(let k=4;k<22;k++) confidence=Math.max(confidence,a[i+k*n])
+    if(confidence<(manual?.065:.115)) continue
+    const bw=a[i+2*n],bh=a[i+3*n]
+    if(Math.min(bw,bh)<Math.min(w,h)*.057 || Math.max(bw/bh,bh/bw)>5.8) continue
+    const x=a[i]-offset.left-bw/2, y=a[i+n]-offset.top-bh/2
+    const x1=clamp(x,0,w), y1=clamp(y,0,h)
+    const width=clamp(x+bw,0,w)-x1, height=clamp(y+bh,0,h)-y1
+    if(width*height<.61*bw*bh || width*height>.94*w*h) continue
+    const edge=x1<2||y1<2||x1+width>w-2||y1+height>h-2
+    proposals.push({x:x1,y:y1,w:width,h:height,confidence,i,edge})
+  }
+  proposals.sort((a,b)=>b.confidence-a.confidence)
+  const filtered=[]
+  for(const o of proposals){
+    if(filtered.some(p=>overlap(o,p)>.44)) continue
+    o.probs=Array.from({length:18},(_,k)=>a[(k+4)*n+o.i])
+    o.coef=Float32Array.from({length:32},(_,k)=>a[(k+22)*n+o.i])
+    filtered.push(o)
+    if(filtered.length===36) break
+  }
+  return filtered
+}
+
+// Follow oriented pixel edges. Keep the longest closed loop of each instance.
+// Only the main contour is rendered, so mask holes never become additional fruit.
+function trace(bits,stride) {
+  const edges=new Map()
+  for(let i=stride;i<bits.length-stride;i++) {
+    if(!bits[i]) continue
+    if(!bits[i-stride]) edges.set(i,i+1)
+    if(!bits[i+1]) edges.set(i+1,i+1+stride)
+    if(!bits[i+stride]) edges.set(i+1+stride,i+stride)
+    if(!bits[i-1]) edges.set(i+stride,i)
+  }
+  let best=[]
+  while(edges.size) {
+    const start=edges.keys().next().value, loop=[]
+    let i=start
+    while(edges.has(i)){
+      loop.push([i%stride,Math.floor(i/stride)])
+      const j=edges.get(i)
+      edges.delete(i)
+      i=j
+    }
+    if(loop.length>best.length) best=loop
+  }
+  return best
+}
+
+function mask(o,proto,offset,rgba,w,h) {
+  const pw=proto.dims[3],ph=proto.dims[2],p=proto.data
+  const x0=Math.max(0,Math.round((o.x+offset.left)/4))
+  const y0=Math.max(0,Math.round((o.y+offset.top)/4))
+  const x1=Math.min(pw,Math.round((o.x+o.w+offset.left)/4))
+  const y1=Math.min(ph,Math.round((o.y+o.h+offset.top)/4))
+  const stride=x1-x0+2, bits=new Uint8Array(stride*(y1-y0+2))
+  let count=0,cx=0,cy=0
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+    let sum=0
+    for(let k=0,j=y*pw+x;k<32;k++,j+=pw*ph) sum+=o.coef[k]*p[j]
+    if(sum<=0)continue
+    bits[(y-y0+1)*stride+(x-x0+1)]=1
+    count++;cx+=x;cy+=y
+  }
+  if(count<22 || count*16<o.w*o.h*.23) return false
+  const samples=[]
+  for(let i=stride;i<bits.length-stride;i++) {
+    if(!bits[i] || !bits[i-1] || !bits[i+1] || !bits[i-stride] || !bits[i+stride])continue
+    const x=(x0+i%stride-1)*4+2-offset.left
+    const y=(y0+Math.floor(i/stride)-1)*4+2-offset.top
+    if(x<0||x>=w||y<0||y>=h) continue
+    const j=4*(y*w+x)
+    samples.push(hsv(rgba[j],rgba[j+1],rgba[j+2]))
+  }
+  o.stats=measure(samples)
+  if(!o.stats)return false
+  const border=trace(bits,stride),len=border.length
+  if(len<12)return false
+  const radius=clamp(Math.round(len/22),2,7)
+  o.points=[]
+  for(let i=0;i<len;i+=Math.max(1,Math.floor(len/80))){
+    let x=0,y=0
+    for(let j=-radius;j<=radius;j++){
+      const pt=border[(len+i+j)%len]
+      x+=pt[0];y+=pt[1]
+    }
+    o.points.push([((x0-1+x/(2*radius+1))*4-offset.left)/w,((y0-1+y/(2*radius+1))*4-offset.top)/h])
+  }
+  o.cx=((cx/count+.5)*4-offset.left)/w
+  o.cy=((cy/count+.5)*4-offset.top)/h
+  return true
+}
+
+async function classifyPatches(model,rgba,w,h,objects) {
+  const size=160, plane=size*size, n=objects.length+1
+  const data=new Float32Array(n*3*plane)
+  for(let z=0;z<n;z++){
+    const o=objects[z-1]
+    const l=o?Math.max(0,o.x-o.w*.23):0, t=o?Math.max(0,o.y-o.h*.23):0
+    const dw=(o?Math.min(w,o.x+o.w*1.23)-l:w)/size
+    const dh=(o?Math.min(h,o.y+o.h*1.23)-t:h)/size
+    for(let y=0;y<size;y++){
+      const iy=clamp(t+(y+.5)*dh-.5,0,h-1.001), y0=Math.floor(iy), v=iy-y0
+      for(let x=0;x<size;x++){
+        const ix=clamp(l+(x+.5)*dw-.5,0,w-1.001), x0=Math.floor(ix), u=ix-x0
+        const j=4*(y0*w+x0), k=j+4*w
+        for(let c=0;c<3;c++) data[(z*3+c)*plane+y*size+x]=(
+          ((1-u)*rgba[j+c]+u*rgba[j+c+4])*(1-v)+((1-u)*rgba[k+c]+u*rgba[k+c+4])*v)/255
+      }
+    }
+  }
+  const {logits}=await model.run({images:new ort.Tensor('float32',data,[n,3,size,size])})
+  const probs=[]
+  for(let i=0;i<n;i++){
+    const row=logits.data.subarray(i*8,(i+1)*8)
+    const max=Math.max(...row), exp=Array.from(row,x=>Math.exp((x-max)*.65))
+    const sum=exp.reduce((a,b)=>a+b,0)
+    probs.push(exp.map(x=>x/sum))
+  }
+  logits.dispose()
+  return probs
+}
+
+export async function analyze(models,{rgba,w,h,manual=-1,live=false}) {
+  const offset=input(rgba,w,h)
+  const {output0,output1}=await models.segment.run({images:offset.images})
+  const found=candidates(output0,offset,w,h,manual>=0)
+    .filter(o=>mask(o,output1,offset,rgba,w,h))
+  output0.dispose();output1.dispose()
+  if(!found.length)return []
+  const limit=live?3:14
+  let scene,crops
+  if(manual<0) {
+    ;[scene,...crops]=await classifyPatches(models.classify,rgba,w,h,found.slice(0,limit))
+  }
+  const output=[]
+  for(let i=0;i<found.length;i++){
+    const o=found[i]
+    let crop=crops?.[i]
+    if(manual<0 && !crop) {
+      // Share evidence from similar-looking fruit in dense crates.
+      let dist=16
+      for(let j=0;j<crops.length;j++){
+        const d=Math.abs(found[j].stats.hue-o.stats.hue)
+        if(d<dist){dist=d;crop=crops[j]}
+      }
+    }
+    const kind=manual<0?identify(o,scene,crop):manual
+    if(kind<0)continue
+    const {x,y,cx,cy,edge,points}=o
+    output.push({x:x/w,y:y/h,w:o.w/w,h:o.h/h,cx,cy,edge,points,kind,...rate(o.stats,kind)})
+  }
+  return output
+}
