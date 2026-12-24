@@ -41,3 +41,39 @@ test('run shipped networks on blank frame, market photo and manual override',asy
     if(manual===0)assert.ok(r.every(o=>o.kind===0))
   }
 })
+
+test('brown skin stays brown even when the fruit itself is the darkest reference',()=>{
+  const brown=hsv(103,66,38), yellow=hsv(242,206,39), black=hsv(32,24,19)
+  const mix=[...Array(68).fill(brown),...Array(10).fill(black),...Array(22).fill(yellow)]
+  const o=rate(measure(mix),2)
+  assert.equal(o.brown,78)
+  assert.equal(o.yellow,22)
+  assert.ok(o.score<25 && o.caution)
+  const uniform=rate(measure(Array(100).fill(brown)),2)
+  assert.equal(uniform.brown,100)
+  assert.equal(uniform.score,0)
+  assert.equal(new Tracker().update([{...o,kind:2,x:.1,y:.2,w:.6,h:.4}]),undefined)
+})
+test('yellow in shadow and green skin do not trigger a browning warning',()=>{
+  for(const pixel of [[245,214,52],[126,108,30],[85,77,21],[121,169,48]]){
+    const o=rate(measure(Array(100).fill(hsv(...pixel)),170),2)
+    assert.ok(o.brown<5)
+    assert.ok(!o.caution)
+    if(pixel[0]>pixel[1])assert.ok(o.score>80)
+  }
+})
+test('more brown skin lowers the score and excludes fruit from the top pick',()=>{
+  const yellow=hsv(235,205,54),brown=hsv(112,72,38)
+  let previous=101
+  for(const n of [0,5,15,30,50,80,95,100]){
+    const data=Array(100).fill(yellow).fill(brown,0,n)
+    const item=rate(measure(data),2)
+    assert.equal(item.brown,n)
+    assert.ok(item.score<previous)
+    assert.equal(item.caution,n>=30)
+    previous=item.score
+  }
+  const base={x:.2,y:.3,w:.26,h:.4,kind:2}
+  const items=[{...base,caution:true,score:37},{...base,x:.5,caution:false,score:89}]
+  assert.equal(new Tracker().update(items),items[1].id)
+})

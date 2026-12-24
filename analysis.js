@@ -14,7 +14,7 @@ export function hsv(r,g,b) {
 
 // Sample only the inside of a neural mask. Exclude hard highlights and very dark
 // pixels from hue measurements, but keep shadows in the dark-area measurement.
-export function measure(samples) {
+export function measure(samples,light=235) {
   if (samples.length<16) return null
   const values=samples.map(p=>p[2]).sort((a,b)=>a-b)
   const v=values[Math.floor(.62*values.length)]
@@ -27,12 +27,46 @@ export function measure(samples) {
   const variation=angles.reduce((a,h)=>a+Math.min(1,distance(h,hue)/32),0)/angles.length
   const green=angles.filter(h=>h>=61 && h<155).length/angles.length
   const yellow=angles.filter(h=>h>=35 && h<=62).length/angles.length
-  return {hue,dark,sat,variation,green,yellow,v}
+  return {hue,dark,sat,variation,green,yellow,v,peel:bananaColor(samples,light)}
+}
+
+// Use scene light to avoid treating uniformly brown skin as its own bright reference.
+export function bananaColor(samples,light=235) {
+  const gain=clamp(235/Math.max(1,light),.94,1.24)
+  let brown=0,yellow=0,green=0,usable=0
+  for(const [h,s,value] of samples) {
+    const v=value*gain
+    if(s<.16 && v>195)continue // white background or glare
+    const warm=clamp((40-h)/10)*clamp((h-3)/9)*clamp((s-.10)/.23)
+    const faded=clamp((214-v)/63)
+    // Dim, saturated yellow in shadow is different from tan or black peel.
+    const black=clamp((82-v)/46)*(1-clamp((h-30)/13)*clamp((s-.25)/.35))
+    const darkPeel=Math.max(warm*faded,black)
+    brown+=darkPeel
+    if(h>=32&&h<64&&s>.25)yellow+=1-darkPeel
+    if(h>=64&&h<140&&s>.25)green+=1-darkPeel
+    usable++
+  }
+  const n=usable||1
+  return {brown:brown/n,yellow:yellow/n,green:green/n,usable}
+}
+
+function rateBanana(stats) {
+  const peel=stats.peel
+  const {brown,yellow,green}=peel
+  const score=Math.round((55+36*yellow+9*(1-stats.variation))*(1-brown)**1.15)
+  const caution=Math.round(brown*100)>=30
+  const note=brown>=.5?'Большая часть кожуры потемнела':
+    caution?'Заметное потемнение кожуры':brown>=.10?'Есть коричневые участки':
+    green>.35?'Кожура ещё зелёная':yellow>.55?'Кожура в основном жёлтая':'Неоднородный цвет кожуры'
+  return {score,note,brown:Math.round(brown*100),yellow:Math.round(yellow*100),caution}
 }
 
 // Soft priors disambiguate common lookalikes. Unsupported objects may be rejected.
 export function identify(o,scene,crop) {
   const {hue:h,sat:s,v}=o.stats, p=o.probs
+  if(o.curvedBanana)return 2
+  if(p[1]>.52 && p[1]>p[0]*2 && (h<24||h>=60) && o.fill>.58 && !o.edge)return 1
   const ratio=Math.max(o.w/o.h,o.h/o.w)
   const red=hueFit(h,6,16), orange=hueFit(h,31,10), yellow=hueFit(h,53,12)
   const green=hueFit(h,97,38), light=v/255
@@ -67,14 +101,12 @@ export function identify(o,scene,crop) {
 
 // A transparent colour/contrast index, never a probability of freshness or edibility.
 export function rate(stats,kind) {
-  const {hue:h,dark,variation,green,yellow,sat}=stats
+  if(kind===2)return rateBanana(stats)
+  const {hue:h,dark,variation,green,sat}=stats
   let color,reason
   if (kind===0) {
     color=.75*hueFit(h,5,22)+.25*(1-green)
     reason=green>.2?'Есть зелёные участки':h>17?'Оттенок ближе к оранжевому':'Преобладает красный цвет'
-  } else if (kind===2) {
-    color=.55*hueFit(h,51,22)+.45*yellow
-    reason=green>.25?'Кожура ещё зелёная':yellow>.52?'Кожура в основном жёлтая':'Неоднородный цвет кожуры'
   } else if (kind===3 || kind===5) {
     color=.78*hueFit(h,kind===3?31:52,19)+.22*(1-green)
     reason=green>.2?'Есть зелёные участки':color<.65?'Нетипичный оттенок':kind===3?'Выраженный оранжевый цвет':'Выраженный жёлтый цвет'
@@ -111,15 +143,15 @@ export class Tracker {
       if(match) {
         prior.delete(match)
         o.id=match.id
-        if(match.kind===o.kind && Math.abs(o.score-match.score)<14)
+        if(match.kind===o.kind && match.caution===o.caution && Math.abs(o.score-match.score)<14)
           o.score=Math.round(.45*o.score+.55*match.score)
       } else o.id=++this.id
     }
     this.last=items
     const counts=Array(products.length).fill(0)
-    for(const o of items)counts[o.kind]++
+    for(const o of items)if(!o.caution)counts[o.kind]++
     const primary=counts.indexOf(Math.max(...counts))
-    const group=items.filter(o=>o.kind===primary)
+    const group=items.filter(o=>!o.caution && o.kind===primary)
     const old=group.find(o=>o.id===this.best)
     const rank=o=>o.score-(o.edge?12:0)+Math.min(1,o.w*o.h*20)
     const top=group.reduce((b,o)=>!b||rank(o)>rank(b)?o:b,null)

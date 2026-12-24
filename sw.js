@@ -1,12 +1,12 @@
 const prefix='fresh-scan-cache-'
-const name=prefix+'0.1.1-b'
+const name=prefix+'0.1.2'
 const shell=['./','./index.html','./app.js','./analysis.js','./vision.js','./worker.js','./render.js','./style.css',
  './manifest.webmanifest','./example.jpg','./icon.svg','./icon-512.png','./touch.png',
  './vendor/ort.wasm.min.mjs','./vendor/ort-wasm-simd-threaded.mjs','./vendor/ort-wasm.bin',
  './models/segment.bin','./models/classify.bin']
 const urls=new Set(shell.map(s=>new URL(s,self.location.href).href))
 self.addEventListener('install',event=>{
- event.waitUntil(caches.open(name).then(cache=>cache.addAll(shell.map(s=>new Request(s,{cache:/^\.\/(vendor|models)\//.test(s)?'default':'no-cache'})))))
+ event.waitUntil(caches.open(name).then(cache=>cache.addAll(shell.map(s=>new Request(s,{cache:/^\.\/(vendor|models)\//.test(s)?'default':'reload'})))).then(()=>self.skipWaiting()))
 })
 self.addEventListener('activate',event=>{
  event.waitUntil((async()=>{

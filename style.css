@@ -92,3 +92,8 @@ main{min-height:304px;height:100dvh;grid-template-rows:48px minmax(0,1fr);gap:0 
 #arrow,#privacy{display:none}#title{font-size:19px}#note,#eyebrow{font-size:13px}#go{font-size:15px;padding:0 6px;gap:5px}#gallery{width:48px}
 }
 @media(prefers-reduced-motion:reduce){*,*:after{animation:none!important;transition:none!important}}
+
+#result.caution #eyebrow,#detail.caution #grade,#detail.caution #even{color:#ffa26c}
+#result.caution #thumb{border-color:#ffa26c}
+.metric{gap:14px;padding:10px 0}
+.metric b{white-space:nowrap}

@@ -86,7 +86,7 @@ export function draw(overlay,objects,best,selected,box) {
   if(!objects.length || !box) return
   const {x,y,w,h}=box
   const visible=objects.filter(o=>!o.lost)
-  const order=o=>o.id===selected?4:o.id===best?3:o.edge?0:1
+  const order=o=>o.id===selected?4:o.id===best?3:o.caution?2:o.edge?0:1
   visible.sort((a,b)=>order(a)-order(b)||a.w*a.h-b.w*b.h)
   g.save()
   g.beginPath();g.rect(x,y,w,h);g.clip()
@@ -101,8 +101,8 @@ export function draw(overlay,objects,best,selected,box) {
       g.quadraticCurveTo(X+w*a[0],Y+h*a[1],X+w*(a[0]+b[0])/2,Y+h*(a[1]+b[1])/2)
     }
     g.closePath()
-    g.lineWidth=top||active?3:1.45
-    g.strokeStyle=active&&!top?'#fff':top?'#b9ff77':o.score<68?'#ffcb74':'#fff9dcbd'
+    g.lineWidth=top||active||o.caution?3:1.45
+    g.strokeStyle=o.caution?'#ff905e':active&&!top?'#fff':top?'#b9ff77':o.score<68?'#ffcb74':'#fff9dcbd'
     g.shadowColor=top?'#adff67':'#0005'
     g.shadowBlur=top?13:4
     if(top||active){g.fillStyle=top?'#c2ff701c':'#ffffff17';g.fill()}
@@ -120,10 +120,10 @@ export function draw(overlay,objects,best,selected,box) {
     labels.push({x:lx,y:ly,w:wide,h:high})
     g.beginPath();g.roundRect(lx-wide/2,ly-high/2,wide,high,high/2)
     g.shadowColor='#0004';g.shadowBlur=6
-    g.fillStyle=top?'#b9fb77':active?'white':'#111712ce'
+    g.fillStyle=o.caution?'#ff9a67':top?'#b9fb77':active?'white':'#111712ce'
     g.fill();g.shadowBlur=0
     if(!top){g.lineWidth=1;g.strokeStyle='#ffffff45';g.stroke()}
-    g.fillStyle=top||active?'#12200c':'#fff'
+    g.fillStyle=top||active||o.caution?'#12200c':'#fff'
     g.textAlign='center';g.textBaseline='middle';g.font='bold '+(top?17:14)+'px -apple-system,system-ui,sans-serif'
     if(top){
       g.beginPath()

@@ -7,7 +7,7 @@ const sample=new Image(), motion=new Motion()
 const tips=[
   'Для красных помидоров учитываю долю красного и зелёного. Жёлтые и полосатые сорта могут получить меньше баллов.',
   'Яблоки бывают разных цветов. Баллы зависят от ровности оттенка и контраста тёмных участков. Естественный румянец тоже влияет на результат.',
-  'Выше балл у жёлтой кожуры с меньшим количеством тёмных пятен. Для выпечки может лучше подойти банан с крапинками.',
+  'Доли рассчитаны по видимой кожуре. Зелёные участки и переходы цвета считаются отдельно. По кожуре нельзя определить состояние мякоти.',
   'Для апельсина смотрю на оранжевый оттенок кожуры. Зелёные участки сами по себе ничего не говорят о вкусе.',
   'Цвет зависит от сорта. По фото можно сравнить оттенок кожуры, а мягкость придётся проверить рукой.',
   'Для лимона ориентируюсь на жёлтый цвет. Проверяй кожуру с разных сторон, особенно при тёплом свете.',
@@ -18,7 +18,7 @@ let token=0,request=0,manual=-1,lastFrame=null,job=null,results=[],best,selected
 let toastTimer,bootTimer,flowTime=0,next=0,attempt=0,loadingCamera=false
 let liveSize=352,misses=0
 const isLive=()=>mode==='live'
-const current=()=>results.find(o=>o.id===selected)||results.find(o=>o.id===best)
+const current=()=>results.find(o=>o.id===selected)||results.find(o=>o.id===best)||results[0]
 
 function message(text) {
   $('toast').textContent=text;$('toast').hidden=false
@@ -39,6 +39,7 @@ function update() {
   const pending=!failed&&(!ready || (!o && (dirty||busy) && !isLive()))
   $('frame').classList.toggle('loading',pending)
   $('result').disabled=!o
+  $('result').classList.toggle('caution',Boolean(o?.caution))
   $('arrow').hidden=$('thumb').hidden=!o
   $('count').hidden=!results.length
   if(results.length) $('count').textContent=results.length+' в кадре'
@@ -47,9 +48,9 @@ function update() {
     a='Распознавание недоступно';b='Не удалось запустить ИИ';c='Проверь интернет и открой сайт в свежей версии Safari.'
   }else if(o){
     const same=results.filter(p=>p.kind===o.kind).length
-    a=o.id!==best?'Выбранный плод':same===1?'Внешний вид':'Лучший по виду'
+    a=o.caution?'Сильное потемнение':o.id!==best?'Выбранный плод':same===1?'Внешний вид':'Лучший по виду'
     b=products[o.kind]+' · '+o.score+' из 100'
-    c=o.note
+    c=o.caution?'Потемнело около '+o.brown+'% видимой кожуры':o.note
     if(lastFrame)crop(lastFrame,$('thumb'),o)
   }else if(pending){
     a='Подготовка';b=ready?'Анализирую кадр':'Загружаю модели';c=ready?'Ищу контуры плодов':'При первом запуске около 7 МБ'
@@ -233,10 +234,14 @@ function detail(o) {
   crop(lastFrame,$('zoom'),o)
   $('grade').textContent=o.score
   $('description').textContent=o.note
-  $('even').textContent=o.even+' / 100'
-  $('dark').textContent=o.dark+'%'
+  const banana=o.kind===2
+  $('detail').classList.toggle('caution',Boolean(o.caution))
+  $('metricOne').textContent=banana?'Коричневые и чёрные участки':'Ровность оттенка'
+  $('metricTwo').textContent=banana?'Жёлтые участки':'Тёмные участки'
+  $('even').textContent=banana?'≈ '+o.brown+'%':o.even+' / 100'
+  $('dark').textContent=banana?'≈ '+o.yellow+'%':o.dark+'%'
   $('tip').textContent=tips[o.kind]
-  $('showBest').hidden=o.id===best
+  $('showBest').hidden=best==null||o.id===best
   openSheet('detail',products[o.kind])
 }
 $('showBest').onclick=()=>{sheet.close();selected=null;update();paint()}
@@ -267,7 +272,15 @@ $('result').onclick=()=>detail(current())
 overlay.onclick=e=>{
   const b=rect(),r=overlay.getBoundingClientRect()
   const u=(e.clientX-r.left-b.x)/b.w,v=(e.clientY-r.top-b.y)/b.h
+  // An arched fruit can extend far beyond its mask centroid.
   const hits=results.filter(o=>!o.lost).map(o=>{
+    const px=u-(o.dx||0),py=v-(o.dy||0),p=o.points
+    let inside=false
+    for(let i=0,j=p.length-1;i<p.length;j=i++){
+      const [x1,y1]=p[i],[x2,y2]=p[j]
+      if((y1>py)!==(y2>py) && px<(x2-x1)*(py-y1)/(y2-y1)+x1)inside=!inside
+    }
+    if(inside)return {o,d:0}
     const dx=Math.abs(u-o.cx-(o.dx||0)),dy=Math.abs(v-o.cy-(o.dy||0))
     return {o,d:Math.hypot(dx/Math.max(o.w,36/b.w),dy/Math.max(o.h,36/b.h))}
   }).sort((a,b)=>a.d-b.d)
