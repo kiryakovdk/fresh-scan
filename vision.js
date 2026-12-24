@@ -51,48 +51,103 @@ function candidates(t,offset,w,h,manual) {
   return filtered
 }
 
-// Follow oriented pixel edges. Keep the longest closed loop of each instance.
-// Only the main contour is rendered, so mask holes never become additional fruit.
+// Turn mask pixels into closed loops. A diagonal junction can have TWO outgoing
+// edges. Consume each edge once so a broken path cannot cut across the fruit.
 function trace(bits,stride) {
   const edges=new Map()
+  function add(a,b) {
+    if(edges.has(a)) edges.get(a).push(b)
+    else edges.set(a,[b])
+  }
   for(let i=stride;i<bits.length-stride;i++) {
     if(!bits[i]) continue
-    if(!bits[i-stride]) edges.set(i,i+1)
-    if(!bits[i+1]) edges.set(i+1,i+1+stride)
-    if(!bits[i+stride]) edges.set(i+1+stride,i+stride)
-    if(!bits[i-1]) edges.set(i+stride,i)
+    if(!bits[i-stride]) add(i,i+1)
+    if(!bits[i+1]) add(i+1,i+1+stride)
+    if(!bits[i+stride]) add(i+1+stride,i+stride)
+    if(!bits[i-1]) add(i+stride,i)
   }
   let best=[]
   while(edges.size) {
     const start=edges.keys().next().value, loop=[]
     let i=start
-    while(edges.has(i)){
+    do {
+      const next=edges.get(i)
+      if(!next)break
       loop.push([i%stride,Math.floor(i/stride)])
-      const j=edges.get(i)
-      edges.delete(i)
+      const j=next.pop()
+      if(!next.length)edges.delete(i)
       i=j
-    }
-    if(loop.length>best.length) best=loop
+    }while(i!==start)
+    if(i===start&&loop.length>best.length)best=loop
   }
   return best
 }
 
-function mask(o,proto,offset,rgba,w,h) {
+// Resolve overlap before measuring colour. Where two masks cover one pixel,
+// prefer stronger mask evidence and the interior of the predicted object.
+function separate(objects,proto,offset) {
   const pw=proto.dims[3],ph=proto.dims[2],p=proto.data
-  const x0=Math.max(0,Math.round((o.x+offset.left)/4))
-  const y0=Math.max(0,Math.round((o.y+offset.top)/4))
-  const x1=Math.min(pw,Math.round((o.x+o.w+offset.left)/4))
-  const y1=Math.min(ph,Math.round((o.y+o.h+offset.top)/4))
-  const stride=x1-x0+2, bits=new Uint8Array(stride*(y1-y0+2))
-  let count=0,cx=0,cy=0
-  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
-    let sum=0
-    for(let k=0,j=y*pw+x;k<32;k++,j+=pw*ph) sum+=o.coef[k]*p[j]
-    if(sum<=0)continue
-    bits[(y-y0+1)*stride+(x-x0+1)]=1
-    count++;cx+=x;cy+=y
+  const owner=new Int16Array(pw*ph).fill(-1)
+  const strength=new Float32Array(pw*ph).fill(-Infinity)
+  objects.forEach((o,idx)=>{
+    const x0=Math.max(0,Math.round((o.x+offset.left)/4))
+    const y0=Math.max(0,Math.round((o.y+offset.top)/4))
+    const x1=Math.min(pw,Math.round((o.x+o.w+offset.left)/4))
+    const y1=Math.min(ph,Math.round((o.y+o.h+offset.top)/4))
+    o.roi={x0,y0,x1,y1}
+    const round=!o.edge && o.probs[2]<.15 && Math.max(o.w/o.h,o.h/o.w)<1.7
+    for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+      const r2=((2*x+1-x0-x1)/(x1-x0))**2+((2*y+1-y0-y1)/(y1-y0))**2
+      let sum=0
+      for(let k=0,j=y*pw+x;k<32;k++,j+=pw*ph)sum+=o.coef[k]*p[j]
+      if(round)sum-=Math.max(0,r2-1.05)*7
+      if(sum<=0)continue
+      const value=Math.min(4,sum)-r2*1.6+o.confidence
+      const pos=y*pw+x
+      if(value>strength[pos]){
+        owner[pos]=idx
+        strength[pos]=value
+      }
+    }
+  })
+  return {owner,pw}
+}
+
+// Retain a single 4-connected component per proposal after a majority filter.
+function connected(bits,stride) {
+  let best=[]
+  for(let start=stride;start<bits.length-stride;start++){
+    if(!bits[start])continue
+    const queue=[start]
+    bits[start]=0
+    for(let j=0;j<queue.length;j++){
+      const k=queue[j]
+      for(const a of [k-1,k+1,k-stride,k+stride]){
+        if(bits[a]){bits[a]=0;queue.push(a)}
+      }
+    }
+    if(queue.length>best.length)best=queue
   }
-  if(count<22 || count*16<o.w*o.h*.23) return false
+  for(const pos of best)bits[pos]=1
+  return best
+}
+
+function mask(o,idx,{owner,pw},offset,rgba,w,h) {
+  const {x0,y0,x1,y1}=o.roi
+  const stride=x1-x0+2,bits=new Uint8Array(stride*(y1-y0+2))
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+    let n=0
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+      if(x+i>=x0&&x+i<x1&&y+j>=y0&&y+j<y1&&owner[(y+j)*pw+x+i]===idx)n++
+    }
+    if(n>=5)bits[(y-y0+1)*stride+x-x0+1]=1
+  }
+  const component=connected(bits,stride),count=component.length
+  if(count<22 || count*16<o.w*o.h*.31)return false
+  const aspect=Math.min(o.w/o.h,o.h/o.w)
+  if(o.probs[2]<.15 && aspect<(o.edge?.39:.36))return false
+  let cx=0,cy=0
+  for(const i of component){cx+=i%stride+x0-1;cy+=Math.floor(i/stride)+y0-1}
   const samples=[]
   for(let i=stride;i<bits.length-stride;i++) {
     if(!bits[i] || !bits[i-1] || !bits[i+1] || !bits[i-stride] || !bits[i+stride])continue
@@ -154,8 +209,9 @@ async function classifyPatches(model,rgba,w,h,objects) {
 export async function analyze(models,{rgba,w,h,manual=-1,live=false}) {
   const offset=input(rgba,w,h)
   const {output0,output1}=await models.segment.run({images:offset.images})
-  const found=candidates(output0,offset,w,h,manual>=0)
-    .filter(o=>mask(o,output1,offset,rgba,w,h))
+  const boxes=candidates(output0,offset,w,h,manual>=0)
+  const owners=separate(boxes,output1,offset)
+  const found=boxes.filter((o,i)=>mask(o,i,owners,offset,rgba,w,h))
   output0.dispose();output1.dispose()
   if(!found.length)return []
   const limit=live?3:14

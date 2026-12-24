@@ -136,7 +136,7 @@ async function start(){
 
 function fail(){
   clearTimeout(bootTimer)
-  if(isLive())freeze()
+  if(isLive()){request++;stop();switchTo('pause',lastFrame||demoFrame())}
   worker?.terminate();failed=true;ready=busy=false;job=null
   results=[];paint();action();update()
 }
@@ -179,6 +179,7 @@ function submit(t){
   if(!ready||busy||t<next||document.hidden||(!live&&!dirty))return
   if(live&&(video.readyState<2||!video.videoWidth||sheet.open))return
   if(!live&&!source)return
+  if(live && (overlay.clientWidth<2 || overlay.clientHeight<2))return
   const size=live?liveSize:544
   const r=live?overlay.clientWidth/Math.max(1,overlay.clientHeight):source.width/source.height
   const w=Math.max(1,Math.round(size*Math.min(1,r))),h=Math.max(1,Math.round(size*Math.min(1,1/r)))
@@ -190,11 +191,11 @@ function submit(t){
   worker.postMessage({w,h,rgba,manual,live,token},[rgba.buffer])
 }
 function loop(t){
+  requestAnimationFrame(loop)
   if(isLive()&&!sheet.open&&results.length&&video.readyState>=2&&t-flowTime>48){
     flowTime=t;motion.update(video,results);paint()
   }
   submit(t)
-  requestAnimationFrame(loop)
 }
 function openSheet(panel,title) {
   for(const k of ['detail','options','help'])$(k).hidden=k!==panel
@@ -225,6 +226,7 @@ function detail(o) {
   selected=o.id
   if(isLive()){
     const image=lastFrame
+    for(const item of results){item.dx=0;item.dy=0;item.lost=false}
     request++;stop();mode='pause';video.hidden=true;still.hidden=false;source=image;token++;dirty=false;action();background()
   }
   update();paint()
@@ -243,6 +245,7 @@ $('gallery').onclick=()=>$('file').click()
 $('file').onchange=async e=>{
   const file=e.target.files[0];if(!file)return
   e.target.value=''
+  if(isLive())freeze()
   const id=++request
   const image=new Image(),url=URL.createObjectURL(file)
   try{

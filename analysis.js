@@ -48,12 +48,16 @@ export function identify(o,scene,crop) {
   const y=[p[0],p[1],p[2],p[3],p[4],p[5],p[8]]
   const confidence=fits.map((fit,i)=>{
     const q=crop ? crop[i]*.7+scene[i]*.3 : scene[i]
+    // A cut fruit can have an entirely different colour inside. Strong agreement
+    // between the patch and the scene should outweigh the skin-colour prior.
+    const agree=Math.min(scene[i],crop?.[i]??0)
     let out=(.13+.87*fit)*(.06+.74*q+.22*Math.min(1,y[i]*3))
-    if (i===0 && h<24 && h>=-9 && s>.56 && p[0]>.04) out+=.18
-    if (i===3 && h<23 && p[0]>.04) out*=.42
+    if(agree>.5 && (i!==3||h>=23||p[3]>p[0]*2.5))out+=.46*agree
+    if (i===0 && h<24 && h>=-9 && s>.56 && p[0]>.04 && p[3]<p[0]*2.5) out+=.18
+    if (i===3 && h<23 && p[0]>.04 && p[3]<p[0]*2.5) out*=.42
     if (i===5 && h>=42 && h<=60 && ratio<1.7 && p[5]>.035) out+=.17
     if (i===2 && p[2]>.35 && ratio>1.5 && h>=33 && h<95) out+=.18
-    if (i===6 && p[8]>.04 && green>.58) out+=.12
+    if (i===6 && p[8]>.04 && green>.58 && q>.1) out+=.12
     return out
   })
   const best=Math.max(...confidence), index=confidence.indexOf(best)
@@ -77,7 +81,7 @@ export function rate(stats,kind) {
   } else {
     // For apples, avocados and melons no one hue implies ripeness.
     color=clamp(1-variation*.55)
-    reason=kind===6?'Оцениваю только кожуру':kind===4?'Мягкость проверь рукой':variation>.27?'Видны переходы цвета':'Ровный основной оттенок'
+    reason=kind===6?(h<30?'Виден красный участок':'Оцениваю только кожуру'):kind===4?'Мягкость проверь рукой':variation>.27?'Видны переходы цвета':'Ровный основной оттенок'
   }
   const evenness=1-clamp(variation*(kind===6?.68:1.45))
   const clear=1-clamp(dark*4)
